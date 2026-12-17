@@ -1,8 +1,10 @@
+#include "CrashLogger.h"
 #include "DesktopReveal.h"
+#include "MacKeymap.h"
 
 #include <shellapi.h>
+#include <wtsapi32.h>
 
-#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -12,26 +14,31 @@ constexpr wchar_t kAppName[] = L"DesktopReveal";
 constexpr wchar_t kWindowClass[] = L"DesktopRevealTrayWindowClass";
 constexpr wchar_t kMutexName[] = L"Local\\DesktopReveal.SingleInstance";
 constexpr wchar_t kRegConfigKey[] = L"Software\\DesktopReveal";
-constexpr wchar_t kRegRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kAutoStartTaskName[] = L"DesktopReveal";
 
+constexpr UINT kAppIconResId = 1;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kWmTrayIcon = WM_APP + 1;
 
 constexpr UINT kCmdToggleEnable = 1001;
-constexpr UINT kCmdToggleAutoStart = 1002;
-constexpr UINT kCmdToggleNow = 1003;
-constexpr UINT kCmdExit = 1004;
+constexpr UINT kCmdToggleSwapWinCtrl = 1002;
+constexpr UINT kCmdToggleCapsLockIme = 1003;
+constexpr UINT kCmdToggleAutoStart = 1004;
+constexpr UINT kCmdToggleNow = 1005;
+constexpr UINT kCmdExit = 1006;
 
 DesktopReveal* g_reveal = nullptr;
+MacKeymap* g_keymap = nullptr;
 HICON g_trayIcon = nullptr;
 UINT g_taskbarCreatedMsg = 0;
 HWINEVENTHOOK g_fgHook = nullptr;
 bool g_trayAdded = false;
+bool g_wtsRegistered = false;
 
-LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS*)
+void emergencyCleanup()
 {
+    MacKeymap::restoreEmergency();
     DesktopReveal::restoreEmergency();
-    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 std::wstring selfExePath()
@@ -41,131 +48,153 @@ std::wstring selfExePath()
     return n > 0 ? std::wstring(buf, n) : std::wstring();
 }
 
-bool readEnabledSetting()
+bool readBoolSetting(const wchar_t* name, bool defaultVal)
 {
-    DWORD val = 1;
+    DWORD val = defaultVal ? 1 : 0;
     DWORD sz = sizeof(val);
-    if (RegGetValueW(HKEY_CURRENT_USER, kRegConfigKey, L"Enabled", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+    if (RegGetValueW(HKEY_CURRENT_USER, kRegConfigKey, name, RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
         return val != 0;
     }
-    return true;
+    return defaultVal;
 }
 
-void writeEnabledSetting(bool enabled)
+void writeBoolSetting(const wchar_t* name, bool enabled)
 {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegConfigKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
         const DWORD val = enabled ? 1 : 0;
-        RegSetValueExW(key, L"Enabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
         RegCloseKey(key);
     }
 }
 
+bool runHiddenCommand(std::wstring cmdLine, DWORD& exitCode)
+{
+    exitCode = static_cast<DWORD>(-1);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 8000);
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+std::wstring xmlEscape(const std::wstring& s)
+{
+    std::wstring out;
+    out.reserve(s.size() + 16);
+    for (wchar_t ch : s) {
+        switch (ch) {
+        case L'&': out += L"&amp;"; break;
+        case L'<': out += L"&lt;"; break;
+        case L'>': out += L"&gt;"; break;
+        case L'"': out += L"&quot;"; break;
+        case L'\'': out += L"&apos;"; break;
+        default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
 bool isAutoStartEnabled()
 {
-    DWORD type = 0;
-    return RegGetValueW(HKEY_CURRENT_USER, kRegRunKey, kAppName, RRF_RT_REG_SZ, &type, nullptr, nullptr) == ERROR_SUCCESS;
+    DWORD code = 1;
+    std::wstring cmd = std::wstring(L"schtasks.exe /Query /TN \"") + kAutoStartTaskName + L"\"";
+    return runHiddenCommand(std::move(cmd), code) && code == 0;
 }
 
 void setAutoStartEnabled(bool enabled)
 {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+    if (!enabled) {
+        DWORD code = 0;
+        std::wstring cmd = std::wstring(L"schtasks.exe /Delete /TN \"") + kAutoStartTaskName + L"\" /F";
+        runHiddenCommand(std::move(cmd), code);
         return;
     }
-    if (enabled) {
-        const std::wstring exe = selfExePath();
-        if (!exe.empty()) {
-            const std::wstring cmd = L"\"" + exe + L"\"";
-            RegSetValueExW(key, kAppName, 0, REG_SZ,
-                           reinterpret_cast<const BYTE*>(cmd.c_str()),
-                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-        }
-    } else {
-        RegDeleteValueW(key, kAppName);
+
+    const std::wstring exe = selfExePath();
+    if (exe.empty()) {
+        return;
     }
-    RegCloseKey(key);
+
+    // 使用计划任务 XML 注册最高权限登录自启：免 UAC 弹窗、允许笔记本使用电池启动、取消 72 小时运行上限
+    const std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <Triggers>\r\n"
+        L"    <LogonTrigger>\r\n"
+        L"      <Enabled>true</Enabled>\r\n"
+        L"    </LogonTrigger>\r\n"
+        L"  </Triggers>\r\n"
+        L"  <Principals>\r\n"
+        L"    <Principal id=\"Author\">\r\n"
+        L"      <LogonType>InteractiveToken</LogonType>\r\n"
+        L"      <RunLevel>HighestAvailable</RunLevel>\r\n"
+        L"    </Principal>\r\n"
+        L"  </Principals>\r\n"
+        L"  <Settings>\r\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+        L"    <Enabled>true</Enabled>\r\n"
+        L"    <Hidden>false</Hidden>\r\n"
+        L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n"
+        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+        L"  </Settings>\r\n"
+        L"  <Actions Context=\"Author\">\r\n"
+        L"    <Exec>\r\n"
+        L"      <Command>" + xmlEscape(exe) + L"</Command>\r\n"
+        L"    </Exec>\r\n"
+        L"  </Actions>\r\n"
+        L"</Task>\r\n";
+
+    wchar_t tmpDir[MAX_PATH + 1]{};
+    const DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+    if (n == 0 || n > MAX_PATH) {
+        return;
+    }
+    std::wstring xmlPath(tmpDir, n);
+    if (!xmlPath.empty() && xmlPath.back() != L'\\' && xmlPath.back() != L'/') {
+        xmlPath.push_back(L'\\');
+    }
+    xmlPath += L"DesktopReveal-task.xml";
+
+    HANDLE fh = CreateFileW(xmlPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    const uint16_t bom = 0xFEFF;
+    DWORD written = 0;
+    WriteFile(fh, &bom, sizeof(bom), &written, nullptr);
+    WriteFile(fh, xml.data(), static_cast<DWORD>(xml.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(fh);
+
+    DWORD code = 0;
+    std::wstring cmd = std::wstring(L"schtasks.exe /Create /TN \"") + kAutoStartTaskName
+        + L"\" /XML \"" + xmlPath + L"\" /F";
+    runHiddenCommand(std::move(cmd), code);
+    DeleteFileW(xmlPath.c_str());
 }
 
-// 运行时绘制一枚 32x32 32-bit ARGB 极简「窗口向两侧推开」托盘图标（无需外部 .ico 文件）
-HICON createTrayIcon()
+HICON loadTrayIcon(HINSTANCE hInstance)
 {
-    constexpr int kSize = 32;
-    BITMAPV5HEADER bi{};
-    bi.bV5Size = sizeof(bi);
-    bi.bV5Width = kSize;
-    bi.bV5Height = -kSize; // top-down
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    uint32_t* pixels = nullptr;
-    HDC hdc = GetDC(nullptr);
-    HBITMAP colorBmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS,
-                                        reinterpret_cast<void**>(&pixels), nullptr, 0);
-    ReleaseDC(nullptr, hdc);
-    if (!colorBmp || !pixels) {
-        return LoadIconW(nullptr, IDI_APPLICATION);
-    }
-
-    auto setPx = [&](int x, int y, uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
-        if (x < 0 || x >= kSize || y < 0 || y >= kSize) {
-            return;
-        }
-        pixels[y * kSize + x] = (uint32_t(a) << 24) | (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
-    };
-
-    auto inRoundRect = [](double x, double y, double l, double t, double r, double b, double rad) {
-        const double cx = (x < l + rad) ? (l + rad) : (x > r - rad ? r - rad : x);
-        const double cy = (y < t + rad) ? (t + rad) : (y > b - rad ? b - rad : y);
-        const double dx = x - cx;
-        const double dy = y - cy;
-        return dx * dx + dy * dy <= rad * rad;
-    };
-
-    for (int y = 0; y < kSize; ++y) {
-        for (int x = 0; x < kSize; ++x) {
-            const double px = x + 0.5;
-            const double py = y + 0.5;
-            if (!inRoundRect(px, py, 2.0, 4.0, 30.0, 28.0, 6.0)) {
-                setPx(x, y, 0, 0, 0, 0);
-                continue;
-            }
-            // 深蓝灰圆角底板（浅/深色任务栏均清晰）
-            const bool isBorder = !inRoundRect(px, py, 3.6, 5.6, 28.4, 26.4, 4.6);
-            if (isBorder) {
-                setPx(x, y, 255, 226, 232, 240);
-                continue;
-            }
-            // 左右两个向边缘避让的白色窗口条
-            const bool leftPane = inRoundRect(px, py, 6.0, 9.0, 11.2, 23.0, 2.0);
-            const bool rightPane = inRoundRect(px, py, 20.8, 9.0, 26.0, 23.0, 2.0);
-            if (leftPane || rightPane) {
-                setPx(x, y, 255, 255, 255, 255);
-            } else {
-                // 中心渐变蓝底
-                const double t = (py - 4.0) / 24.0;
-                const uint8_t r = static_cast<uint8_t>(28 + t * 18);
-                const uint8_t g = static_cast<uint8_t>(118 + t * 28);
-                const uint8_t b = static_cast<uint8_t>(224 - t * 22);
-                setPx(x, y, 255, r, g, b);
-            }
-        }
-    }
-
-    HBITMAP maskBmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
-    ICONINFO ii{};
-    ii.fIcon = TRUE;
-    ii.hbmColor = colorBmp;
-    ii.hbmMask = maskBmp;
-    HICON icon = CreateIconIndirect(&ii);
-    DeleteObject(colorBmp);
-    DeleteObject(maskBmp);
-    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+    const int cx = GetSystemMetrics(SM_CXSMICON);
+    const int cy = GetSystemMetrics(SM_CYSMICON);
+    HICON icon = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(kAppIconResId), IMAGE_ICON,
+        cx > 0 ? cx : 32, cy > 0 ? cy : 32, LR_DEFAULTCOLOR));
+    return icon ? icon : LoadIconW(hInstance, MAKEINTRESOURCEW(kAppIconResId));
 }
 
 void addTrayIcon(HWND hwnd)
@@ -201,12 +230,16 @@ void showContextMenu(HWND hwnd)
         return;
     }
     const bool enabled = g_reveal && g_reveal->isEnabled();
+    const bool swapWinCtrl = g_keymap && g_keymap->isSwapWinCtrlEnabled();
+    const bool capsLockIme = g_keymap && g_keymap->isCapsLockImeEnabled();
     const bool autoStart = isAutoStartEnabled();
     const bool revealed = g_reveal && g_reveal->isRevealed();
 
     AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : MF_UNCHECKED), kCmdToggleEnable, L"单击壁纸以显示桌面");
-    AppendMenuW(menu, MF_STRING | (autoStart ? MF_CHECKED : MF_UNCHECKED), kCmdToggleAutoStart, L"开机自动启动");
+    AppendMenuW(menu, MF_STRING | (swapWinCtrl ? MF_CHECKED : MF_UNCHECKED), kCmdToggleSwapWinCtrl, L"Win ↔ Ctrl 互换");
+    AppendMenuW(menu, MF_STRING | (capsLockIme ? MF_CHECKED : MF_UNCHECKED), kCmdToggleCapsLockIme, L"CapsLock 切换输入法");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (autoStart ? MF_CHECKED : MF_UNCHECKED), kCmdToggleAutoStart, L"开机自动启动（管理员）");
     AppendMenuW(menu, MF_STRING, kCmdToggleNow, revealed ? L"恢复所有窗口" : L"立即显示桌面");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
@@ -248,7 +281,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_reveal) {
                 const bool next = !g_reveal->isEnabled();
                 g_reveal->setEnabled(next);
-                writeEnabledSetting(next);
+                writeBoolSetting(L"Enabled", next);
+            }
+            break;
+        case kCmdToggleSwapWinCtrl:
+            if (g_keymap) {
+                const bool next = !g_keymap->isSwapWinCtrlEnabled();
+                g_keymap->setSwapWinCtrlEnabled(next);
+                writeBoolSetting(L"SwapWinCtrl", next);
+            }
+            break;
+        case kCmdToggleCapsLockIme:
+            if (g_keymap) {
+                const bool next = !g_keymap->isCapsLockImeEnabled();
+                g_keymap->setCapsLockImeEnabled(next);
+                writeBoolSetting(L"CapsLockSwitchIme", next);
             }
             break;
         case kCmdToggleAutoStart:
@@ -270,9 +317,20 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_QUERYENDSESSION:
         return TRUE;
 
+    case WM_WTSSESSION_CHANGE:
+        if ((wParam == WTS_SESSION_LOCK || wParam == WTS_SESSION_UNLOCK) && g_keymap) {
+            g_keymap->releaseAll();
+        }
+        return 0;
+
     case WM_ENDSESSION:
-        if (wParam && g_reveal) {
-            g_reveal->stop();
+        if (wParam) {
+            if (g_keymap) {
+                g_keymap->stop();
+            }
+            if (g_reveal) {
+                g_reveal->stop();
+            }
         }
         return 0;
 
@@ -281,9 +339,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_DESTROY:
+        if (g_wtsRegistered) {
+            WTSUnRegisterSessionNotification(hwnd);
+            g_wtsRegistered = false;
+        }
         if (g_fgHook) {
             UnhookWinEvent(g_fgHook);
             g_fgHook = nullptr;
+        }
+        if (g_keymap) {
+            g_keymap->stop();
         }
         if (g_reveal) {
             g_reveal->stop();
@@ -301,7 +366,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 {
-    SetUnhandledExceptionFilter(unhandledExceptionFilter);
+    CrashLogger::install(emergencyCleanup);
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutexName);
     if (!mutex) {
@@ -313,12 +378,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     }
 
     g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
-    g_trayIcon = createTrayIcon();
+    g_trayIcon = loadTrayIcon(hInstance);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = wndProc;
     wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(kAppIconResId));
+    wc.hIconSm = g_trayIcon;
     wc.lpszClassName = kWindowClass;
     if (!RegisterClassExW(&wc)) {
         DestroyIcon(g_trayIcon);
@@ -338,8 +405,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 
     DesktopReveal reveal;
     g_reveal = &reveal;
-    reveal.setEnabled(readEnabledSetting());
+    reveal.setEnabled(readBoolSetting(L"Enabled", true));
     reveal.start();
+
+    MacKeymap keymap;
+    g_keymap = &keymap;
+    keymap.setSwapWinCtrlEnabled(readBoolSetting(L"SwapWinCtrl", true));
+    keymap.setCapsLockImeEnabled(readBoolSetting(L"CapsLockSwitchIme", true));
+    keymap.start();
+
+    g_wtsRegistered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
 
     g_fgHook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
@@ -354,6 +429,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         DispatchMessageW(&msg);
     }
 
+    g_keymap = nullptr;
     g_reveal = nullptr;
     if (g_trayIcon) {
         DestroyIcon(g_trayIcon);
