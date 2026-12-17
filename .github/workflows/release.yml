@@ -1,0 +1,87 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (MINGW64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+
+      - name: Configure & Build
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/Release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/Release -j
+
+      - name: Verify Zero External DLL Dependencies
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          ls -lh build/Release/DesktopReveal.exe
+          imports=$(objdump -p build/Release/DesktopReveal.exe | grep "DLL Name:" | awk '{print $3}')
+          echo "$imports"
+          if echo "$imports" | grep -qiE 'lib(gcc|stdc\+\+|winpthread)'; then
+            echo "::error::Unexpected MinGW runtime DLL dependency detected!"
+            exit 1
+          fi
+
+      - name: Package Release Assets
+        run: |
+          $version = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev-$("${{ github.sha }}".Substring(0, 7))" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build/Release/DesktopReveal.exe dist/DesktopReveal.exe
+          Compress-Archive -Path build/Release/DesktopReveal.exe, README.md -DestinationPath "dist/DesktopReveal-$version-win64.zip" -Force
+
+          $hashes = Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $hashes | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DesktopReveal-win64
+          path: dist/
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/DesktopReveal.exe
+            dist/DesktopReveal-*-win64.zip
+            dist/SHA256SUMS.txt
