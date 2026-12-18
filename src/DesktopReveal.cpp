@@ -22,6 +22,12 @@
 #ifndef LLMHF_INJECTED
 #define LLMHF_INJECTED 0x00000001
 #endif
+#ifndef LLKHF_INJECTED
+#define LLKHF_INJECTED 0x00000010
+#endif
+#ifndef LLKHF_ALTDOWN
+#define LLKHF_ALTDOWN 0x00000020
+#endif
 #ifndef SWP_ASYNCWINDOWPOS
 #define SWP_ASYNCWINDOWPOS 0x4000
 #endif
@@ -36,6 +42,7 @@
 #endif
 
 DesktopReveal* DesktopReveal::s_instance = nullptr;
+DesktopReveal* DesktopReveal::s_kbInstance = nullptr;
 
 namespace {
 
@@ -205,6 +212,37 @@ bool hasOpenPopupMenu()
             || cls == L"PopupHost"
             || cls == L"DropDown"
             || cls == L"Windows.UI.Core.CoreWindow") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isAnyModifierHeld(DWORD kbFlags)
+{
+    if ((kbFlags & LLKHF_ALTDOWN) != 0) {
+        return true;
+    }
+    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0
+        || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0
+        || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0
+        || (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
+        || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+}
+
+bool hasActiveTextInput()
+{
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (!GetGUIThreadInfo(0, &gti)) {
+        return false;
+    }
+    if (gti.hwndCaret != nullptr) {
+        return true;
+    }
+    if (gti.hwndFocus) {
+        const std::wstring cls = windowClassName(gti.hwndFocus);
+        if (cls == L"Edit" || cls == L"RichEdit20W" || cls == L"RICHEDIT50W") {
             return true;
         }
     }
@@ -1105,6 +1143,89 @@ LRESULT CALLBACK DesktopReveal::mouseHookProc(int code, WPARAM wParam, LPARAM lP
     return CallNextHookEx(self ? self->m_hook : nullptr, code, wParam, lParam);
 }
 
+void DesktopReveal::startKbHookThread()
+{
+    if (m_kbHookThread.joinable()) {
+        return;
+    }
+    m_kbHookThreadId.store(0, std::memory_order_release);
+    s_kbInstance = this;
+    m_kbHookThread = std::thread(&DesktopReveal::kbHookThreadMain, this);
+}
+
+void DesktopReveal::stopKbHookThread()
+{
+    if (!m_kbHookThread.joinable()) {
+        return;
+    }
+    for (int i = 0; i < 100 && m_kbHookThreadId.load(std::memory_order_acquire) == 0; ++i) {
+        Sleep(1);
+    }
+    const DWORD tid = m_kbHookThreadId.load(std::memory_order_acquire);
+    if (tid != 0) {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+    m_kbHookThread.join();
+    m_kbHookThreadId.store(0, std::memory_order_release);
+    if (s_kbInstance == this) {
+        s_kbInstance = nullptr;
+    }
+}
+
+void DesktopReveal::kbHookThreadMain()
+{
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    m_kbHookThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+
+    m_spaceSwallowed = false;
+    m_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, &DesktopReveal::keyboardHookProc, GetModuleHandleW(nullptr), 0);
+    if (!m_kbHook) {
+        return;
+    }
+
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    UnhookWindowsHookEx(m_kbHook);
+    m_kbHook = nullptr;
+    m_spaceSwallowed = false;
+}
+
+LRESULT CALLBACK DesktopReveal::keyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    DesktopReveal* self = s_kbInstance;
+    if (code >= 0 && self) {
+        const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+        if (isDown || isUp) {
+            const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+            const bool isInjected = (kb->flags & LLKHF_INJECTED) != 0;
+            if (!isInjected && kb->vkCode == VK_SPACE) {
+                if (isDown) {
+                    if (self->m_spaceSwallowed) {
+                        return 1;
+                    }
+                    if (self->m_revealed.load(std::memory_order_acquire)
+                        && !isAnyModifierHeld(kb->flags)
+                        && !hasOpenPopupMenu()
+                        && !hasActiveTextInput()) {
+                        self->m_spaceSwallowed = true;
+                        self->enqueueAction(PendingAction::RevealOff);
+                        return 1;
+                    }
+                } else if (self->m_spaceSwallowed) {
+                    self->m_spaceSwallowed = false;
+                    return 1;
+                }
+            }
+        }
+    }
+    return CallNextHookEx(self ? self->m_kbHook : nullptr, code, wParam, lParam);
+}
+
 void DesktopReveal::enqueueAction(PendingAction action, const ClickCandidate* click)
 {
     {
@@ -1223,17 +1344,20 @@ void DesktopReveal::workerThreadMain()
         if (action == PendingAction::RevealOn) {
             if (fileExists(stateFilePath())) {
                 m_revealed.store(true, std::memory_order_release);
+                startKbHookThread();
                 continue;
             }
             auto items = collectRevealItems();
             if (items.empty()) {
                 m_revealed.store(false, std::memory_order_release);
+                stopKbHookThread();
                 continue;
             }
             if (!writeStateFile(items)) {
                 continue;
             }
             m_revealed.store(true, std::memory_order_release);
+            startKbHookThread();
             animateItems(items, true);
 
             if (!interruptibleSleep(150, gen)) {
@@ -1270,6 +1394,7 @@ void DesktopReveal::workerThreadMain()
                 writeStateFile(items);
             }
         } else if (action == PendingAction::RevealOff) {
+            stopKbHookThread();
             auto items = loadAndRemoveStateFile();
             m_revealed.store(false, std::memory_order_release);
             if (items.empty()) {
@@ -1287,5 +1412,6 @@ void DesktopReveal::workerThreadMain()
         }
     }
 
+    stopKbHookThread();
     cleanupRemoteBuffer();
 }

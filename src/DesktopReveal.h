@@ -48,6 +48,9 @@ private:
     void startHookThread();
     void stopHookThread();
     void hookThreadMain();
+    void startKbHookThread();
+    void stopKbHookThread();
+    void kbHookThreadMain();
     void workerThreadMain();
 
     void enqueueAction(PendingAction action, const ClickCandidate* click = nullptr);
@@ -56,7 +59,9 @@ private:
     void cleanupRemoteBuffer();
 
     static LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK keyboardHookProc(int code, WPARAM wParam, LPARAM lParam);
     static DesktopReveal* s_instance;
+    static DesktopReveal* s_kbInstance;
 
     std::thread m_hookThread;
     std::atomic<DWORD> m_hookThreadId{0};
@@ -67,6 +72,11 @@ private:
     DWORD m_lDownTime = 0;
     DWORD m_lastClickTime = 0;
     bool m_hasLastClick = false;
+
+    std::thread m_kbHookThread;
+    std::atomic<DWORD> m_kbHookThreadId{0};
+    HHOOK m_kbHook = nullptr;
+    bool m_spaceSwallowed = false;
 
     std::thread m_workerThread;
     std::mutex m_mutex;
