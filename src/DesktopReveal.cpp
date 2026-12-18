@@ -160,6 +160,57 @@ bool isFullscreenGameActive()
     return false;
 }
 
+bool hasVisibleTopWindowClass(const wchar_t* className, bool checkCloaked)
+{
+    HWND h = nullptr;
+    while ((h = FindWindowExW(nullptr, h, className, nullptr)) != nullptr) {
+        if (!IsWindowVisible(h)) {
+            continue;
+        }
+        RECT r{};
+        if (!GetWindowRect(h, &r) || r.right <= r.left || r.bottom <= r.top) {
+            continue;
+        }
+        if (checkCloaked) {
+            int cloaked = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool hasOpenPopupMenu()
+{
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(0, &gti)) {
+        constexpr DWORD kMenuFlags = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+        if ((gti.flags & kMenuFlags) != 0 || gti.hwndMenuOwner != nullptr) {
+            return true;
+        }
+    }
+    if (hasVisibleTopWindowClass(L"#32768", false)) {
+        return true;
+    }
+    if (hasVisibleTopWindowClass(L"Xaml_WindowedPopupClass", true)) {
+        return true;
+    }
+    if (HWND fg = GetForegroundWindow()) {
+        const std::wstring cls = windowClassName(fg);
+        if (cls == L"#32768"
+            || cls == L"Xaml_WindowedPopupClass"
+            || cls == L"PopupHost"
+            || cls == L"DropDown"
+            || cls == L"Windows.UI.Core.CoreWindow") {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool desktopHitAt(POINT p, HWND& outLv)
 {
     outLv = nullptr;
@@ -755,52 +806,29 @@ std::vector<RevealItem> collectRevealItems()
             const int hh = r.bottom - r.top;
 
             const double nx = ((r.left + r.right) / 2.0 - (m.left + m.right) / 2.0) / std::max(1.0, (m.right - m.left) / 2.0);
-            const double ny = ((r.top + r.bottom) / 2.0 - (m.top + m.bottom) / 2.0) / std::max(1.0, (m.bottom - m.top) / 2.0);
-            const bool ok[4] = {
-                !isSideBlocked(c.mons, m, 0),
-                !isSideBlocked(c.mons, m, 1),
-                !isSideBlocked(c.mons, m, 2),
-                !isSideBlocked(c.mons, m, 3),
+            const bool canSide[4] = {
+                !isSideBlocked(c.mons, m, 0) && !ontoOther(c.mons, m, work, r, 0, peek),
+                !isSideBlocked(c.mons, m, 1) && !ontoOther(c.mons, m, work, r, 1, peek),
+                !isSideBlocked(c.mons, m, 2) && !ontoOther(c.mons, m, work, r, 2, peek),
+                !isSideBlocked(c.mons, m, 3) && !ontoOther(c.mons, m, work, r, 3, peek),
             };
             const uint64_t monKey = (static_cast<uint64_t>(static_cast<uint32_t>(m.left)) << 32)
                 | static_cast<uint32_t>(m.top);
             std::array<int, 4>& bal = c.balance[monKey];
 
+            // 优先左右避让（含竖屏与双屏场景），仅当左右两侧都不可用时才回退到下/上避让
             int side = -1;
-            if (std::abs(nx) < 0.12 && std::abs(ny) < 0.12) {
-                int cands[3];
-                int nCands = 0;
-                if (ok[0] && !ontoOther(c.mons, m, work, r, 0, peek)) {
-                    cands[nCands++] = 0;
-                }
-                if (ok[1] && !ontoOther(c.mons, m, work, r, 1, peek)) {
-                    cands[nCands++] = 1;
-                }
-                if (nCands < 2 && ok[2] && !ontoOther(c.mons, m, work, r, 2, peek)) {
-                    cands[nCands++] = 2;
-                }
-                for (int i = 0; i < nCands; ++i) {
-                    const int cd = cands[i];
-                    if (side < 0 || bal[cd] < bal[side]) {
-                        side = cd;
-                    }
-                }
-            } else {
-                const int horz = std::abs(nx) < 0.05 ? (bal[0] <= bal[1] ? 0 : 1) : (nx < 0 ? 0 : 1);
-                const bool preferBottom = ny > 0 && std::abs(ny) > std::abs(nx);
-                const int order[3] = {
-                    preferBottom ? 2 : horz,
-                    preferBottom ? horz : 2,
-                    1 - horz,
-                };
-                for (int sd : order) {
-                    if (ok[sd] && !ontoOther(c.mons, m, work, r, sd, peek)) {
-                        side = sd;
-                        break;
-                    }
-                }
-            }
-            if (side < 0 && ok[3] && !ontoOther(c.mons, m, work, r, 3, peek)) {
+            if (canSide[0] && canSide[1]) {
+                side = (std::abs(nx) < 0.12)
+                    ? (bal[0] <= bal[1] ? 0 : 1)
+                    : (nx < 0 ? 0 : 1);
+            } else if (canSide[0]) {
+                side = 0;
+            } else if (canSide[1]) {
+                side = 1;
+            } else if (canSide[2]) {
+                side = 2;
+            } else if (canSide[3]) {
                 side = 3;
             }
             if (side < 0) {
@@ -1051,7 +1079,9 @@ LRESULT CALLBACK DesktopReveal::mouseHookProc(int code, WPARAM wParam, LPARAM lP
                 self->m_lArmed = false;
                 self->m_lDownLv = nullptr;
                 HWND lv = nullptr;
-                if (self->m_enabled.load(std::memory_order_acquire) && desktopHitAt(ms->pt, lv)) {
+                if (self->m_enabled.load(std::memory_order_acquire)
+                    && !hasOpenPopupMenu()
+                    && desktopHitAt(ms->pt, lv)) {
                     self->m_lArmed = true;
                     self->m_lDownLv = lv;
                     self->m_lDownPt = ms->pt;
