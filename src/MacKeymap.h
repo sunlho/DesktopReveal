@@ -26,7 +26,17 @@ public:
     void setCapsLockImeEnabled(bool enabled);
 
     void releaseAll();
+    void reinstallHook();
     static void restoreEmergency();
+
+    struct KeyHookOps {
+        void (*sendInputs)(UINT count, const INPUT* inputs, void* ctx) = nullptr;
+        bool (*isKeyDown)(WORD vk, void* ctx) = nullptr;
+        void* ctx = nullptr;
+    };
+
+    // 返回 true 表示吞掉该按键事件，false 表示放行
+    bool handleKeyEvent(WORD vk, bool isDown, DWORD flags, const KeyHookOps& ops);
 
 private:
     void syncHookState();

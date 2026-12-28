@@ -47,6 +47,7 @@ DesktopReveal* DesktopReveal::s_kbInstance = nullptr;
 namespace {
 
 constexpr uintptr_t kSelfInjectedMark = 0x44524556; // "DREV"
+constexpr UINT kWmReinstallHook = WM_APP + 11;
 constexpr UINT kSwpMoveFlags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_NOOWNERZORDER;
 
 using GetWinDpiCtxFn = DPI_AWARENESS_CONTEXT(WINAPI*)(HWND);
@@ -1037,6 +1038,14 @@ void DesktopReveal::onForegroundChanged(HWND hwnd)
     }
 }
 
+void DesktopReveal::reinstallHook()
+{
+    const DWORD tid = m_hookThreadId.load(std::memory_order_acquire);
+    if (tid != 0 && tid != GetCurrentThreadId()) {
+        PostThreadMessageW(tid, kWmReinstallHook, 0, 0);
+    }
+}
+
 void DesktopReveal::restoreEmergency()
 {
     static std::atomic_flag restoring = ATOMIC_FLAG_INIT;
@@ -1089,20 +1098,53 @@ void DesktopReveal::hookThreadMain()
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
     m_hookThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
-    m_lArmed = false;
-    m_lDownLv = nullptr;
-    m_hook = SetWindowsHookExW(WH_MOUSE_LL, &DesktopReveal::mouseHookProc, GetModuleHandleW(nullptr), 0);
-    if (!m_hook) {
+    auto installHook = [this]() -> bool {
+        if (m_hook) {
+            UnhookWindowsHookEx(m_hook);
+            m_hook = nullptr;
+        }
+        m_lArmed = false;
+        m_lDownLv = nullptr;
+        m_hook = SetWindowsHookExW(WH_MOUSE_LL, &DesktopReveal::mouseHookProc, GetModuleHandleW(nullptr), 0);
+        return m_hook != nullptr;
+    };
+
+    auto ensureHookWithRetry = [&]() -> bool {
+        while (!installHook()) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 500, QS_ALLINPUT);
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    return false;
+                }
+                if (msg.hwnd == nullptr && msg.message == kWmReinstallHook) {
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        return true;
+    };
+
+    if (!ensureHookWithRetry()) {
         return;
     }
 
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.hwnd == nullptr && msg.message == kWmReinstallHook) {
+            if (!ensureHookWithRetry()) {
+                break;
+            }
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    UnhookWindowsHookEx(m_hook);
-    m_hook = nullptr;
+    if (m_hook) {
+        UnhookWindowsHookEx(m_hook);
+        m_hook = nullptr;
+    }
 }
 
 LRESULT CALLBACK DesktopReveal::mouseHookProc(int code, WPARAM wParam, LPARAM lParam)

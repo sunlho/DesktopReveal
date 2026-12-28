@@ -28,6 +28,7 @@ public:
     void revealOff();
 
     void onForegroundChanged(HWND hwnd);
+    void reinstallHook();
 
     static void restoreEmergency();
 

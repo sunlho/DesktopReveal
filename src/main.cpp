@@ -19,6 +19,8 @@ constexpr wchar_t kAutoStartTaskName[] = L"DesktopReveal";
 constexpr UINT kAppIconResId = 1;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kWmTrayIcon = WM_APP + 1;
+constexpr UINT_PTR kTimerInitRetry = 1;
+constexpr UINT kInitRetryIntervalMs = 1500;
 
 constexpr UINT kCmdToggleEnable = 1001;
 constexpr UINT kCmdToggleSwapWinCtrl = 1002;
@@ -132,6 +134,7 @@ void setAutoStartEnabled(bool enabled)
         L"  <Triggers>\r\n"
         L"    <LogonTrigger>\r\n"
         L"      <Enabled>true</Enabled>\r\n"
+        L"      <Delay>PT3S</Delay>\r\n"
         L"    </LogonTrigger>\r\n"
         L"  </Triggers>\r\n"
         L"  <Principals>\r\n"
@@ -210,6 +213,42 @@ void addTrayIcon(HWND hwnd)
     g_trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
 }
 
+void allowTaskbarCreatedMessage(HWND hwnd)
+{
+    if (g_taskbarCreatedMsg == 0) {
+        return;
+    }
+    // 本进程以管理员权限运行，必须放行 UIPI 过滤才能收到中等权限 Explorer 广播的 TaskbarCreated
+    CHANGEFILTERSTRUCT cfs{};
+    cfs.cbSize = sizeof(cfs);
+    if (!ChangeWindowMessageFilterEx(hwnd, g_taskbarCreatedMsg, MSGFLT_ALLOW, &cfs)) {
+        ChangeWindowMessageFilter(g_taskbarCreatedMsg, MSGFLT_ADD);
+    }
+}
+
+void CALLBACK fgWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD);
+
+void ensureShellAndSessionHooks(HWND hwnd)
+{
+    if (!g_wtsRegistered) {
+        g_wtsRegistered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    }
+    if (!g_fgHook) {
+        g_fgHook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+            nullptr, fgWinEventProc, 0, 0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+    if (!g_trayAdded) {
+        addTrayIcon(hwnd);
+    }
+    if (g_trayAdded && g_wtsRegistered && g_fgHook) {
+        KillTimer(hwnd, kTimerInitRetry);
+    } else {
+        SetTimer(hwnd, kTimerInitRetry, kInitRetryIntervalMs, nullptr);
+    }
+}
+
 void removeTrayIcon(HWND hwnd)
 {
     if (!g_trayAdded) {
@@ -262,11 +301,24 @@ void CALLBACK fgWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObjec
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (g_taskbarCreatedMsg != 0 && msg == g_taskbarCreatedMsg) {
-        addTrayIcon(hwnd);
+        g_trayAdded = false;
+        ensureShellAndSessionHooks(hwnd);
+        if (g_reveal) {
+            g_reveal->reinstallHook();
+        }
+        if (g_keymap) {
+            g_keymap->reinstallHook();
+        }
         return 0;
     }
 
     switch (msg) {
+    case WM_TIMER:
+        if (wParam == kTimerInitRetry) {
+            ensureShellAndSessionHooks(hwnd);
+        }
+        return 0;
+
     case kWmTrayIcon:
         if (LOWORD(lParam) == WM_LBUTTONUP && g_reveal) {
             g_reveal->toggle();
@@ -318,8 +370,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return TRUE;
 
     case WM_WTSSESSION_CHANGE:
-        if ((wParam == WTS_SESSION_LOCK || wParam == WTS_SESSION_UNLOCK) && g_keymap) {
+        if (wParam == WTS_SESSION_LOCK && g_keymap) {
             g_keymap->releaseAll();
+        } else if (wParam == WTS_SESSION_UNLOCK) {
+            if (g_keymap) {
+                g_keymap->reinstallHook();
+            }
+            if (g_reveal) {
+                g_reveal->reinstallHook();
+            }
+            ensureShellAndSessionHooks(hwnd);
         }
         return 0;
 
@@ -339,6 +399,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_DESTROY:
+        KillTimer(hwnd, kTimerInitRetry);
         if (g_wtsRegistered) {
             WTSUnRegisterSessionNotification(hwnd);
             g_wtsRegistered = false;
@@ -403,6 +464,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         return 1;
     }
 
+    allowTaskbarCreatedMessage(hwnd);
+
     DesktopReveal reveal;
     g_reveal = &reveal;
     reveal.setEnabled(readBoolSetting(L"Enabled", true));
@@ -414,14 +477,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     keymap.setCapsLockImeEnabled(readBoolSetting(L"CapsLockSwitchIme", true));
     keymap.start();
 
-    g_wtsRegistered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
-
-    g_fgHook = SetWinEventHook(
-        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-        nullptr, fgWinEventProc, 0, 0,
-        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-
-    addTrayIcon(hwnd);
+    ensureShellAndSessionHooks(hwnd);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

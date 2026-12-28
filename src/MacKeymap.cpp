@@ -12,6 +12,7 @@ namespace {
 
 constexpr uintptr_t kInjectedMark = 0x44524B4D; // "DRKM"
 constexpr UINT kWmReleaseAll = WM_APP + 10;
+constexpr UINT kWmReinstallHook = WM_APP + 11;
 
 struct SwapEntry {
     WORD source;
@@ -47,7 +48,13 @@ void sendKey(WORD vk, bool keyUp)
     SendInput(1, &in, sizeof(INPUT));
 }
 
-void sendCtrlSpace(bool ctrlAlreadyDown)
+void sendKeyWithOps(WORD vk, bool keyUp, const MacKeymap::KeyHookOps& ops)
+{
+    INPUT in = makeKeyInput(vk, keyUp);
+    ops.sendInputs(1, &in, ops.ctx);
+}
+
+void sendCtrlSpaceWithOps(bool ctrlAlreadyDown, const MacKeymap::KeyHookOps& ops)
 {
     INPUT inputs[4]{};
     UINT count = 0;
@@ -59,7 +66,17 @@ void sendCtrlSpace(bool ctrlAlreadyDown)
     if (!ctrlAlreadyDown) {
         inputs[count++] = makeKeyInput(VK_LCONTROL, true);
     }
-    SendInput(count, inputs, sizeof(INPUT));
+    ops.sendInputs(count, inputs, ops.ctx);
+}
+
+void osSendInputs(UINT count, const INPUT* inputs, void*)
+{
+    SendInput(count, const_cast<INPUT*>(inputs), sizeof(INPUT));
+}
+
+bool osIsKeyDown(WORD vk, void*)
+{
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
 int findSwapIndex(WORD vk)
@@ -139,6 +156,14 @@ void MacKeymap::releaseAll()
     }
 }
 
+void MacKeymap::reinstallHook()
+{
+    const DWORD tid = m_hookThreadId.load(std::memory_order_acquire);
+    if (tid != 0 && tid != GetCurrentThreadId()) {
+        PostThreadMessageW(tid, kWmReinstallHook, 0, 0);
+    }
+}
+
 void MacKeymap::restoreEmergency()
 {
     static std::atomic_flag restoring = ATOMIC_FLAG_INIT;
@@ -200,11 +225,6 @@ void MacKeymap::hookThreadMain()
     }
     m_capsDown = false;
 
-    m_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &MacKeymap::keyboardHookProc, GetModuleHandleW(nullptr), 0);
-    if (!m_hook) {
-        return;
-    }
-
     auto flushHeld = [this]() {
         for (int i = 0; i < 4; ++i) {
             if (m_modDown[i]) {
@@ -215,18 +235,118 @@ void MacKeymap::hookThreadMain()
         m_capsDown = false;
     };
 
+    auto installHook = [this, &flushHeld]() -> bool {
+        if (m_hook) {
+            UnhookWindowsHookEx(m_hook);
+            m_hook = nullptr;
+        }
+        flushHeld();
+        m_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &MacKeymap::keyboardHookProc, GetModuleHandleW(nullptr), 0);
+        return m_hook != nullptr;
+    };
+
+    auto ensureHookWithRetry = [&]() -> bool {
+        while (!installHook()) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 500, QS_ALLINPUT);
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    return false;
+                }
+                if (msg.hwnd == nullptr && msg.message == kWmReleaseAll) {
+                    flushHeld();
+                    continue;
+                }
+                if (msg.hwnd == nullptr && msg.message == kWmReinstallHook) {
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        return true;
+    };
+
+    if (!ensureHookWithRetry()) {
+        return;
+    }
+
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.hwnd == nullptr && msg.message == kWmReleaseAll) {
             flushHeld();
+            continue;
+        }
+        if (msg.hwnd == nullptr && msg.message == kWmReinstallHook) {
+            if (!ensureHookWithRetry()) {
+                break;
+            }
             continue;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    UnhookWindowsHookEx(m_hook);
-    m_hook = nullptr;
+    if (m_hook) {
+        UnhookWindowsHookEx(m_hook);
+        m_hook = nullptr;
+    }
     flushHeld();
+}
+
+bool MacKeymap::handleKeyEvent(WORD vk, bool isDown, DWORD flags, const KeyHookOps& ops)
+{
+    // 忽略所有软件合成按键（包括自身与其他工具的 SendInput），防止劫持其他软件快捷键或与外部改键工具死循环互吞
+    if ((flags & LLKHF_INJECTED) != 0) {
+        return false;
+    }
+
+    // 1. Win <-> Ctrl 双向互换
+    if (m_swapWinCtrl.load(std::memory_order_acquire)) {
+        const int idx = findSwapIndex(vk);
+        if (idx >= 0) {
+            const WORD target = kSwapTable[idx].target;
+            if (isDown) {
+                // 若 m_modDown 因 UAC / 安全桌面漏收 KEYUP 而失步，根据系统实际按键状态自愈重发
+                if (!m_modDown[idx] || !ops.isKeyDown(target, ops.ctx)) {
+                    m_modDown[idx] = true;
+                    sendKeyWithOps(target, false, ops);
+                }
+                return true;
+            }
+            if (m_modDown[idx]) {
+                m_modDown[idx] = false;
+                sendKeyWithOps(target, true, ops);
+                return true;
+            }
+            // 按键在启用前就已按下：放行原始 KEYUP，避免物理键卡住
+            return false;
+        }
+    }
+
+    // 2. CapsLock：单按 Ctrl+Space 切输入法；Shift+CapsLock 切换一次大小写
+    if (vk == VK_CAPITAL && m_capsLockIme.load(std::memory_order_acquire)) {
+        if (isDown) {
+            if (!m_capsDown) {
+                m_capsDown = true;
+                const bool shiftHeld = ops.isKeyDown(VK_LSHIFT, ops.ctx) || ops.isKeyDown(VK_RSHIFT, ops.ctx);
+                if (shiftHeld) {
+                    INPUT toggle[2] = {makeKeyInput(VK_CAPITAL, false), makeKeyInput(VK_CAPITAL, true)};
+                    ops.sendInputs(2, toggle, ops.ctx);
+                } else {
+                    // 以系统真实 Ctrl 状态为准，避免 m_modDown 失步导致只发送纯空格
+                    const bool ctrlAlreadyDown = ops.isKeyDown(VK_LCONTROL, ops.ctx)
+                        || ops.isKeyDown(VK_RCONTROL, ops.ctx);
+                    sendCtrlSpaceWithOps(ctrlAlreadyDown, ops);
+                }
+            }
+            return true;
+        }
+        if (m_capsDown) {
+            m_capsDown = false;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 LRESULT CALLBACK MacKeymap::keyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
@@ -237,56 +357,9 @@ LRESULT CALLBACK MacKeymap::keyboardHookProc(int code, WPARAM wParam, LPARAM lPa
         const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
         if (isDown || isUp) {
             const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-            const bool isSelfInjected = (kb->flags & LLKHF_INJECTED) != 0
-                && static_cast<uintptr_t>(kb->dwExtraInfo) == kInjectedMark;
-            if (!isSelfInjected) {
-                const WORD vk = static_cast<WORD>(kb->vkCode);
-
-                // 1. Win <-> Ctrl 双向互换
-                if (self->m_swapWinCtrl.load(std::memory_order_acquire)) {
-                    const int idx = findSwapIndex(vk);
-                    if (idx >= 0) {
-                        if (isDown) {
-                            if (!self->m_modDown[idx]) {
-                                self->m_modDown[idx] = true;
-                                sendKey(kSwapTable[idx].target, false);
-                            }
-                            return 1;
-                        }
-                        if (self->m_modDown[idx]) {
-                            self->m_modDown[idx] = false;
-                            sendKey(kSwapTable[idx].target, true);
-                            return 1;
-                        }
-                        // 按键在启用前就已按下：放行原始 KEYUP，避免物理键卡住
-                        return CallNextHookEx(self->m_hook, code, wParam, lParam);
-                    }
-                }
-
-                // 2. CapsLock：单按 Ctrl+Space 切输入法；Shift+CapsLock 切换一次大小写
-                if (vk == VK_CAPITAL && self->m_capsLockIme.load(std::memory_order_acquire)) {
-                    if (isDown) {
-                        if (!self->m_capsDown) {
-                            self->m_capsDown = true;
-                            const bool shiftHeld = ((GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0)
-                                || ((GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0);
-                            if (shiftHeld) {
-                                INPUT toggle[2] = {makeKeyInput(VK_CAPITAL, false), makeKeyInput(VK_CAPITAL, true)};
-                                SendInput(2, toggle, sizeof(INPUT));
-                            } else {
-                                const bool ctrlAlreadyDown = self->m_modDown[0] || self->m_modDown[1]
-                                    || ((GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0)
-                                    || ((GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0);
-                                sendCtrlSpace(ctrlAlreadyDown);
-                            }
-                        }
-                        return 1;
-                    }
-                    if (self->m_capsDown) {
-                        self->m_capsDown = false;
-                        return 1;
-                    }
-                }
+            const KeyHookOps ops{&osSendInputs, &osIsKeyDown, nullptr};
+            if (self->handleKeyEvent(static_cast<WORD>(kb->vkCode), isDown, kb->flags, ops)) {
+                return 1;
             }
         }
     }
